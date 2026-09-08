@@ -1,23 +1,29 @@
 #!/usr/bin/env node
 /**
- * Integration test: simulates the LLM calling toolbox_create with a simple spec,
- * then validates the full CLI contract on the produced tool.
+ * Focused integration tests for toolbox storage, generated scripts, registry,
+ * validation, and generated skill content. Uses PI_TOOLBOX_DIR so tests never
+ * touch the real ~/.pi/agent/toolbox directory.
  */
 
-import { mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { rejects } from "node:assert/strict";
+import { tmpdir } from "node:os";
 
-const HOME = process.env.HOME;
-const TOOLBOX = `${HOME}/.pi/agent/toolbox`;
-const INSTALLS_DIR = `${TOOLBOX}/installs`;
-const BIN_DIR = `${TOOLBOX}/bin`;
-const REGISTRY_DIR = `${TOOLBOX}/registry`;
-const SKILLS_DIR = `${TOOLBOX}/skills`;
+const testRoot = mkdtempSync(join(tmpdir(), "pi-cli-dynamic-tools-"));
+process.env.PI_TOOLBOX_DIR = join(testRoot, "toolbox");
 
-const HELP_SECTIONS = ["NAME", "USAGE", "DESCRIPTION", "OPTIONS", "EXAMPLES", "EXIT CODES"];
+process.on("exit", () => rmSync(testRoot, { recursive: true, force: true }));
+const moduleUrl = (file) => new URL(`./src/${file}`, import.meta.url).href;
+const { BIN_DIR, HELP_SECTIONS, INSTALLS_DIR, REGISTRY_DIR, SKILLS_DIR, TOOLBOX_DIR } = await import(moduleUrl("types.ts"));
+const { buildScript } = await import(moduleUrl("skeleton.ts"));
+const { install, uninstall } = await import(moduleUrl("installer.ts"));
+const { getEntry, listEntries } = await import(moduleUrl("registry.ts"));
+const { validate } = await import(moduleUrl("validator.ts"));
+const extension = (await import(moduleUrl("index.ts"))).default;
+
 const TOOL_NAME = "echo-test";
-
 let passed = 0;
 let failed = 0;
 
@@ -34,22 +40,6 @@ function run(bin, args) {
     return { stdout: err.stdout || "", stderr: err.stderr || "", exitCode: err.status ?? 1 };
   }
 }
-
-// ─── Cleanup from previous runs ───
-for (const dir of [join(INSTALLS_DIR, TOOL_NAME), join(SKILLS_DIR, TOOL_NAME)]) {
-  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
-}
-for (const f of [join(BIN_DIR, TOOL_NAME), join(REGISTRY_DIR, `${TOOL_NAME}.json`)]) {
-  if (existsSync(f)) rmSync(f, { force: true });
-}
-
-// ─── Step 1: Build the skeleton script from a ToolSpec ───
-
-console.log("\n=== Step 1: Build skeleton from ToolSpec ===");
-
-// Read skeleton.ts source to extract buildScript logic.
-// Since we can't import .ts directly, we replicate buildScript inline.
-// This is what the extension does internally.
 
 const spec = {
   name: TOOL_NAME,
@@ -72,196 +62,187 @@ const spec = {
   process.exit(0);`,
 };
 
-// Build the script (replicating skeleton.ts logic)
-const script = `#!/usr/bin/env node
-import { parseArgs } from "node:util";
-${spec.imports}
+try {
+  const { loadExtensions } = await import(new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
+  const loaded = await loadExtensions([new URL("./src/index.ts", import.meta.url).pathname], process.cwd());
+  assert(loaded.errors.length === 0 && loaded.extensions.length === 1, "real pi 0.85.1 loader loads extension without errors");
 
-const NAME = ${JSON.stringify(spec.name)};
-const VERSION = "1.0.0";
-const DESCRIPTION = ${JSON.stringify(spec.description)};
+  console.log("\n=== Step 1: storage is test-scoped ===");
+  assert(TOOLBOX_DIR === process.env.PI_TOOLBOX_DIR, "PI_TOOLBOX_DIR controls toolbox root");
+  assert(!TOOLBOX_DIR.includes(`${process.env.HOME}/.pi/agent/toolbox`), "test toolbox is not the real home toolbox");
 
-const HELP = \`NAME
-  \${NAME} - \${DESCRIPTION}
+  console.log("\n=== Step 2: build script via implementation ===");
+  const script = buildScript(spec);
+  assert(script.includes("parseArgs"), "buildScript returns CLI source");
+  for (const section of HELP_SECTIONS) {
+    assert(script.includes(section), `script contains help section ${section}`);
+  }
 
-USAGE
-  \${NAME} <args> [options]
-  \${NAME} <subcommand>
+  console.log("\n=== Step 3: install and validate via implementation ===");
+  const result = await install(spec);
+  assert(result.success, `install succeeds${result.error ? `: ${result.error}` : ""}`);
+  assert(Boolean(result.entry), "install returns registry entry");
+  assert(existsSync(join(INSTALLS_DIR, TOOL_NAME, "index.mjs")), "index.mjs created");
+  assert(existsSync(join(BIN_DIR, TOOL_NAME)), "wrapper created");
+  assert(existsSync(join(REGISTRY_DIR, `${TOOL_NAME}.json`)), "registry entry written");
+  assert(existsSync(join(SKILLS_DIR, TOOL_NAME, "SKILL.md")), "generated SKILL.md written");
 
-DESCRIPTION
-  \${DESCRIPTION}
+  const validation = await validate(result.entry.binPath);
+  assert(validation.passed, "validate() passes generated wrapper");
+  for (const check of validation.checks) {
+    assert(check.passed, `${check.name} passes`);
+  }
 
-OPTIONS
-${spec.options_help}
-  --json               Output as JSON
-  --help, -h           Show this help message
-  --version            Show version
+  console.log("\n=== Step 4: generated tool behavior ===");
+  const wrapperPath = result.entry.binPath;
+  const echoPlain = run(wrapperPath, ["hello", "world"]);
+  assert(echoPlain.exitCode === 0, "echo plain exits 0");
+  assert(echoPlain.stdout.includes("hello world"), "echo plain has correct output");
 
-EXAMPLES
-${spec.examples_help}
+  const echoJson = run(wrapperPath, ["-t", "test123", "--json"]);
+  assert(echoJson.exitCode === 0, "--json exits 0");
+  try {
+    const obj = JSON.parse(echoJson.stdout);
+    assert(obj.echoed === "test123", "--json has correct echoed value");
+  } catch { assert(false, "--json is valid JSON"); }
 
-EXIT CODES
-  0   Success
-  1   General error
-  2   Network error
-  3   Invalid arguments
-\`;
+  const echoNoArgs = run(wrapperPath, []);
+  assert(echoNoArgs.exitCode === 3, "no args exits with code 3");
+  assert(echoNoArgs.stderr.includes("text is required"), "no args error on stderr");
 
-const SCHEMA = ${spec.schema};
-
-const TOOL_PARSE_OPTIONS = ${spec.parse_options};
-
-async function run(values, positionals) {
-${spec.run_code}
-}
-
-async function doctor() {
-${spec.doctor_code}
-}
-
-function die(msg, code = 1) {
-  process.stderr.write(msg + "\\n");
-  process.exit(code);
-}
-
-async function main() {
-  const { values, positionals } = parseArgs({
-    options: {
-      ...TOOL_PARSE_OPTIONS,
-      json: { type: "boolean", default: false },
-      help: { type: "boolean", short: "h", default: false },
-      version: { type: "boolean", default: false },
+  console.log("\n=== Step 5: Pi active tool alignment ===");
+  const registeredTools = new Map();
+  const handlers = new Map();
+  let activeTools = ["other_extension_tool"];
+  const fakePi = {
+    registerTool(tool) {
+      registeredTools.set(tool.name, tool);
+      activeTools = [...new Set([...activeTools, tool.name])];
     },
-    allowPositionals: true,
-    strict: false,
+    registerCommand() {},
+    on(event, handler) { handlers.set(event, handler); },
+    getAllTools() { return [...registeredTools.values()]; },
+    getActiveTools() { return [...activeTools]; },
+    setActiveTools(next) { activeTools = next; },
+  };
+  extension(fakePi);
+  await handlers.get("session_start")();
+  assert(registeredTools.has("toolbox_create"), "toolbox_create registered");
+  assert(registeredTools.has("toolbox_manage"), "toolbox_manage registered");
+  assert(registeredTools.has(result.entry.piToolName), "generated tool registered");
+  assert(activeTools.includes("toolbox_create"), "toolbox_create remains active");
+  assert(activeTools.includes("toolbox_manage"), "toolbox_manage remains active");
+  assert(activeTools.includes("other_extension_tool"), "other extension active tool preserved");
+  assert(!activeTools.includes(result.entry.piToolName), "generated tool inactive by default");
+  await registeredTools.get("toolbox_manage").execute("test-call", { action: "enable", name: TOOL_NAME });
+  assert(activeTools.includes(result.entry.piToolName), "toolbox_manage enable adds generated tool");
+  assert(activeTools.includes("other_extension_tool"), "enable preserves other extension active tool");
+
+  const generatedTool = registeredTools.get(result.entry.piToolName);
+  assert(generatedTool.parameters.properties.args.type === "array", "generated tool args parameter is an array");
+  assert(generatedTool.parameters.properties.args.items.type === "string", "generated tool args array contains strings");
+  const generatedArgvResult = await generatedTool.execute("test-call", {
+    args: ["alpha beta", "quote \"mark\"", "apostrophe 'value'"],
+  });
+  assert(
+    JSON.parse(generatedArgvResult.content[0].text).echoed === "alpha beta quote \"mark\" apostrophe 'value'",
+    "generated tool forwards argv entries with spaces and quotes unchanged",
+  );
+
+  const makeCreateSpec = (name) => ({
+    ...spec,
+    name,
+    examples_help: `  ${name} ok`,
+    schema: `{ name: "${name}", version: "1.0.0", input: {}, output: {} }`,
+    doctor_code: `  console.log("OK: ${name} is operational");\n  process.exit(0);`,
+  });
+  const executeCreate = async (createSpec, ctx) => registeredTools.get("toolbox_create").execute("test-call", {
+    ...createSpec,
+    dependencies: JSON.stringify(createSpec.dependencies),
+  }, undefined, undefined, ctx);
+  let lastConfirmPrompt = "";
+  const fakeCtx = (hasUI, confirmed) => ({
+    hasUI,
+    ui: {
+      async confirm(title, message) {
+        lastConfirmPrompt = `${title}\n${message}`;
+        return confirmed;
+      },
+    },
   });
 
-  if (values.help) { console.log(HELP); process.exit(0); }
-  if (values.version) { console.log(VERSION); process.exit(0); }
+  const noUiSpec = makeCreateSpec("create-no-ui");
+  const noUiResult = await executeCreate(noUiSpec, fakeCtx(false, true));
+  assert(noUiResult.content[0].text.includes("requires interactive confirmation"), "toolbox_create without UI fails closed clearly");
+  assert(!existsSync(join(REGISTRY_DIR, "create-no-ui.json")), "toolbox_create without UI writes no registry entry");
+  assert(!existsSync(join(INSTALLS_DIR, "create-no-ui")), "toolbox_create without UI writes no install directory");
+  assert(!existsSync(join(SKILLS_DIR, "create-no-ui")), "toolbox_create without UI writes no skill");
 
-  const sub = positionals[0];
-  if (sub === "schema") { console.log(JSON.stringify(SCHEMA, null, 2)); process.exit(0); }
-  if (sub === "doctor") { await doctor(); return; }
+  const declinedSpec = makeCreateSpec("create-declined");
+  const declinedResult = await executeCreate(declinedSpec, fakeCtx(true, false));
+  assert(declinedResult.content[0].text.includes("declined"), "toolbox_create declined confirmation fails closed clearly");
+  assert(!existsSync(join(REGISTRY_DIR, "create-declined.json")), "toolbox_create declined writes no registry entry");
+  assert(!existsSync(join(INSTALLS_DIR, "create-declined")), "toolbox_create declined writes no install directory");
+  assert(!existsSync(join(SKILLS_DIR, "create-declined")), "toolbox_create declined writes no skill");
 
-  try {
-    const result = await run(values, positionals);
-    if (values.json) {
-      console.log(JSON.stringify(result, null, 2));
-    } else if (typeof result === "string") {
-      console.log(result);
-    } else {
-      console.log(JSON.stringify(result, null, 2));
-    }
-  } catch (err) {
-    die("Error: " + err.message, err.code || 1);
-  }
+  const acceptedSpec = makeCreateSpec("create-accepted");
+  const acceptedResult = await executeCreate(acceptedSpec, fakeCtx(true, true));
+  assert(acceptedResult.content[0].text.includes("created and registered"), "toolbox_create accepted confirmation creates tool");
+  assert(registeredTools.has("create_accepted"), "toolbox_create registers accepted generated tool");
+  assert(!activeTools.includes("create_accepted"), "toolbox_create leaves accepted generated tool inactive");
+  assert(activeTools.includes("other_extension_tool"), "toolbox_create accepted preserves other extension active tool");
+  assert(existsSync(join(REGISTRY_DIR, "create-accepted.json")), "toolbox_create accepted writes registry entry");
+  assert(
+    lastConfirmPrompt.includes("arbitrary code") && lastConfirmPrompt.includes("npm") && lastConfirmPrompt.includes("current user's permissions"),
+    "toolbox_create confirmation prompt explains arbitrary code, npm, and permission risk",
+  );
+  assert(uninstall("create-accepted"), "created-by-extension test tool cleaned up");
+
+  console.log("\n=== Regression checks ===");
+  const { runProcess, boundedText, MAX_CAPTURE_BYTES } = await import(moduleUrl("process.ts"));
+  const timeout = await runProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeout: 50 });
+  assert(timeout.failure === "Process timed out", "process deadline enforced");
+  const controller = new AbortController();
+  const pending = runProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { signal: controller.signal });
+  controller.abort();
+  assert((await pending).failure === "Cancelled", "running process cancellation enforced");
+  const overflow = await runProcess(process.execPath, ["-e", "process.stdout.write('x'.repeat(100000))"]);
+  assert(overflow.exitCode !== 0 && overflow.failure.includes("limit"), "output overflow stops execution");
+  assert(Buffer.byteLength(overflow.stdout) <= MAX_CAPTURE_BYTES, "capture memory bounded");
+  assert(boundedText("x\n".repeat(3000)).split("\n").length <= 2000, "line limit enforced");
+  const duplicate = await install(spec);
+  assert(!duplicate.success && Boolean(getEntry(TOOL_NAME)), "duplicate install preserves existing tool");
+  const invalid = await install({ ...spec, name: "../escape" });
+  assert(!invalid.success, "path traversal rejected");
+  const broken = await install({ ...spec, name: "broken-test", run_code: "invalid syntax !!!" });
+  assert(!broken.success && !existsSync(join(INSTALLS_DIR, "broken-test")), "failed validation rolls back owned artifacts");
+  const cancelled = new AbortController();
+  cancelled.abort();
+  const aborted = await install({ ...spec, name: "aborted-test" }, cancelled.signal);
+  assert(!aborted.success && !existsSync(join(INSTALLS_DIR, "aborted-test")), "aborted install writes nothing");
+
+  console.log("\n=== Step 6: registry and skill content ===");
+  assert(getEntry(TOOL_NAME)?.name === TOOL_NAME, "getEntry reads installed entry");
+  assert(listEntries().some((entry) => entry.name === TOOL_NAME), "listEntries includes installed entry");
+
+  const skillContent = readFileSync(join(SKILLS_DIR, TOOL_NAME, "SKILL.md"), "utf8");
+  assert(skillContent.includes("Recreate or Remove"), "skill explains recreate/remove flow");
+  assert(skillContent.includes("action `enable`"), "skill explains current-session enablement");
+  assert(!skillContent.includes("entry.template"), "skill omits stale entry.template references");
+  assert(!skillContent.includes('action "install"'), "skill omits unsupported toolbox_manage install instructions");
+
+  console.log("\n=== Step 7: uninstall via implementation ===");
+  await registeredTools.get("toolbox_manage").execute("remove", { action: "remove", name: TOOL_NAME });
+  assert(!activeTools.includes(result.entry.piToolName), "remove deactivates generated tool");
+  await rejects(() => generatedTool.execute("stale", { args: [] }), /removed or replaced/);
+  assert(true, "removed handler cannot execute");
+  assert(!existsSync(join(INSTALLS_DIR, TOOL_NAME)), "install dir removed");
+  assert(!existsSync(join(REGISTRY_DIR, `${TOOL_NAME}.json`)), "registry entry removed");
+  assert(!existsSync(join(SKILLS_DIR, TOOL_NAME)), "skill dir removed");
+} finally {
+  rmSync(testRoot, { recursive: true, force: true });
+  console.log("  Test artifacts cleaned up");
 }
-
-main();
-`;
-
-// Scaffold
-const installDir = join(INSTALLS_DIR, TOOL_NAME);
-mkdirSync(installDir, { recursive: true });
-mkdirSync(BIN_DIR, { recursive: true });
-mkdirSync(REGISTRY_DIR, { recursive: true });
-mkdirSync(join(SKILLS_DIR, TOOL_NAME), { recursive: true });
-
-writeFileSync(join(installDir, "package.json"), JSON.stringify({
-  name: `toolbox-${TOOL_NAME}`, version: "1.0.0", type: "module",
-  bin: { [TOOL_NAME]: "./index.mjs" },
-}, null, 2), "utf8");
-
-writeFileSync(join(installDir, "index.mjs"), script, "utf8");
-chmodSync(join(installDir, "index.mjs"), 0o755);
-
-assert(existsSync(join(installDir, "index.mjs")), "index.mjs created");
-
-// ─── Step 2: Create wrapper ───
-
-console.log("\n=== Step 2: Create wrapper ===");
-
-const wrapperPath = join(BIN_DIR, TOOL_NAME);
-writeFileSync(wrapperPath, `#!/bin/sh\nexec node "${join(installDir, "index.mjs")}" "$@"\n`, "utf8");
-chmodSync(wrapperPath, 0o755);
-assert(existsSync(wrapperPath), "Wrapper created");
-
-// ─── Step 3: Validate CLI contract ───
-
-console.log("\n=== Step 3: Validate CLI contract ===");
-
-const help = run(wrapperPath, ["--help"]);
-assert(help.exitCode === 0, "--help exits 0");
-for (const section of HELP_SECTIONS) {
-  assert(help.stdout.includes(section), `--help contains "${section}"`);
-}
-
-const shortHelp = run(wrapperPath, ["-h"]);
-assert(shortHelp.exitCode === 0, "-h exits 0");
-assert(shortHelp.stdout.trim() === help.stdout.trim(), "-h matches --help");
-
-const version = run(wrapperPath, ["--version"]);
-assert(version.exitCode === 0, "--version exits 0");
-assert(version.stdout.trim().length > 0, "--version non-empty");
-
-const schema = run(wrapperPath, ["schema"]);
-assert(schema.exitCode === 0, "schema exits 0");
-try {
-  const obj = JSON.parse(schema.stdout);
-  assert(typeof obj === "object" && obj !== null, "schema is JSON object");
-  assert(typeof obj.name === "string", "schema.name exists");
-} catch { assert(false, "schema is valid JSON"); }
-
-const doctor = run(wrapperPath, ["doctor"]);
-assert(doctor.exitCode === 0, "doctor exits 0");
-assert(doctor.stdout.includes("OK"), "doctor reports OK");
-
-// ─── Step 4: Test actual tool logic ───
-
-console.log("\n=== Step 4: Test run logic ===");
-
-const echoPlain = run(wrapperPath, ["hello", "world"]);
-assert(echoPlain.exitCode === 0, "echo plain exits 0");
-assert(echoPlain.stdout.includes("hello world"), "echo plain has correct output");
-
-const echoJson = run(wrapperPath, ["-t", "test123", "--json"]);
-assert(echoJson.exitCode === 0, "--json exits 0");
-try {
-  const obj = JSON.parse(echoJson.stdout);
-  assert(obj.echoed === "test123", "--json has correct echoed value");
-} catch { assert(false, "--json is valid JSON"); }
-
-const echoNoArgs = run(wrapperPath, []);
-assert(echoNoArgs.exitCode === 3, "no args exits with code 3");
-assert(echoNoArgs.stderr.includes("text is required"), "no args error on stderr");
-
-// ─── Step 5: Registry + Skill ───
-
-console.log("\n=== Step 5: Registry and Skill ===");
-
-const entry = {
-  name: TOOL_NAME, version: "1.0.0", description: spec.description,
-  capabilities: [TOOL_NAME], installedAt: new Date().toISOString(),
-  installDir, binPath: wrapperPath, piToolName: TOOL_NAME.replace(/-/g, "_"),
-  promptSnippet: spec.description, promptGuidelines: [],
-};
-writeFileSync(join(REGISTRY_DIR, `${TOOL_NAME}.json`), JSON.stringify(entry, null, 2), "utf8");
-assert(existsSync(join(REGISTRY_DIR, `${TOOL_NAME}.json`)), "Registry entry written");
-
-const skillContent = `---\nname: ${TOOL_NAME}\ndescription: ${spec.description}\n---\n\n# ${TOOL_NAME}\n\n${spec.description}\n`;
-writeFileSync(join(SKILLS_DIR, TOOL_NAME, "SKILL.md"), skillContent, "utf8");
-assert(existsSync(join(SKILLS_DIR, TOOL_NAME, "SKILL.md")), "SKILL.md written");
-
-// ─── Cleanup test artifacts ───
-
-console.log("\n=== Cleanup ===");
-rmSync(installDir, { recursive: true, force: true });
-rmSync(wrapperPath, { force: true });
-rmSync(join(REGISTRY_DIR, `${TOOL_NAME}.json`), { force: true });
-rmSync(join(SKILLS_DIR, TOOL_NAME), { recursive: true, force: true });
-console.log("  Test artifacts cleaned up");
-
-// ─── Summary ───
 
 console.log(`\n${"=".repeat(40)}`);
 console.log(`Results: ${passed} passed, ${failed} failed`);

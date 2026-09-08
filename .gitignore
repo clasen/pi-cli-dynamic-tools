@@ -31,3 +31,5 @@ Thumbs.db
 
 # Test artifacts
 coverage/
+# Local Pi runtime state
+.atl/

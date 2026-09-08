@@ -1,55 +1,72 @@
-import { readFileSync, writeFileSync, readdirSync, existsSync, unlinkSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, readdirSync, existsSync, unlinkSync, mkdirSync, lstatSync } from "node:fs";
 import { join } from "node:path";
-import { REGISTRY_DIR, type RegistryEntry } from "./types.js";
+import { REGISTRY_DIR, INSTALLS_DIR, BIN_DIR, RESERVED_TOOL_NAMES, assertToolName, assertSafePath, type RegistryEntry } from "./types.js";
 
-function ensureDir(): void {
-  if (!existsSync(REGISTRY_DIR)) {
-    mkdirSync(REGISTRY_DIR, { recursive: true });
+export function assertEntry(value: unknown): asserts value is RegistryEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid registry record");
+  const entry = value as RegistryEntry;
+  assertToolName(entry.name);
+  if (entry.generation !== undefined && (typeof entry.generation !== "string" || !/^[a-f0-9-]{36}$/.test(entry.generation))) throw new Error("Invalid generation");
+  for (const key of ["version", "description", "installedAt", "promptSnippet"] as const) {
+    if (typeof entry[key] !== "string" || entry[key].length > 8192) throw new Error(`Invalid registry ${key}`);
   }
-}
-
-export function listEntries(): RegistryEntry[] {
-  ensureDir();
-  const files = readdirSync(REGISTRY_DIR).filter((f) => f.endsWith(".json"));
-  const entries: RegistryEntry[] = [];
-  for (const file of files) {
-    try {
-      const raw = readFileSync(join(REGISTRY_DIR, file), "utf8");
-      entries.push(JSON.parse(raw) as RegistryEntry);
-    } catch {
-      // skip corrupt entries
+  for (const key of ["capabilities", "promptGuidelines"] as const) {
+    if (!Array.isArray(entry[key]) || entry[key].length > 100 || entry[key].some((item) => typeof item !== "string" || item.length > 8192)) {
+      throw new Error(`Invalid registry ${key}`);
     }
   }
-  return entries;
+  if (entry.piToolName !== entry.name.replace(/-/g, "_") || RESERVED_TOOL_NAMES.has(entry.piToolName) ||
+      entry.installDir !== join(INSTALLS_DIR, entry.name) || entry.binPath !== join(BIN_DIR, entry.name) ||
+      !Number.isFinite(Date.parse(entry.installedAt))) throw new Error("Invalid registry identity or paths");
+  assertSafePath(entry.installDir);
+  assertSafePath(entry.binPath);
+  assertSafePath(join(entry.installDir, "index.mjs"));
 }
 
 export function getEntry(name: string): RegistryEntry | undefined {
-  const filePath = join(REGISTRY_DIR, `${name}.json`);
-  if (!existsSync(filePath)) return undefined;
   try {
-    return JSON.parse(readFileSync(filePath, "utf8")) as RegistryEntry;
+    assertToolName(name);
+    const file = join(REGISTRY_DIR, `${name}.json`);
+    assertSafePath(file);
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 128 * 1024) return undefined;
+    const entry: unknown = JSON.parse(readFileSync(file, "utf8"));
+    assertEntry(entry);
+    return entry.name === name ? entry : undefined;
   } catch {
     return undefined;
   }
 }
 
+export function listEntries(): RegistryEntry[] {
+  try {
+    assertSafePath(REGISTRY_DIR);
+    if (!existsSync(REGISTRY_DIR)) return [];
+    return readdirSync(REGISTRY_DIR).filter((file) => file.endsWith(".json"))
+      .map((file) => getEntry(file.slice(0, -5))).filter((entry): entry is RegistryEntry => Boolean(entry));
+  } catch {
+    return [];
+  }
+}
+
 export function saveEntry(entry: RegistryEntry): void {
-  ensureDir();
-  writeFileSync(join(REGISTRY_DIR, `${entry.name}.json`), JSON.stringify(entry, null, 2), "utf8");
+  assertEntry(entry);
+  assertSafePath(REGISTRY_DIR);
+  mkdirSync(REGISTRY_DIR, { recursive: true });
+  writeFileSync(join(REGISTRY_DIR, `${entry.name}.json`), JSON.stringify(entry, null, 2), { encoding: "utf8", flag: "wx" });
 }
 
 export function removeEntry(name: string): boolean {
-  const filePath = join(REGISTRY_DIR, `${name}.json`);
-  if (!existsSync(filePath)) return false;
-  unlinkSync(filePath);
+  assertToolName(name);
+  const file = join(REGISTRY_DIR, `${name}.json`);
+  assertSafePath(file);
+  if (!existsSync(file)) return false;
+  unlinkSync(file);
   return true;
 }
 
 export function findByCapability(capability: string): RegistryEntry | undefined {
   const keyword = capability.toLowerCase();
-  return listEntries().find((e) =>
-    e.capabilities.some((c) => c.toLowerCase().includes(keyword)) ||
-    e.name.toLowerCase().includes(keyword) ||
-    e.description.toLowerCase().includes(keyword),
-  );
+  return listEntries().find((entry) => entry.capabilities.some((item) => item.toLowerCase().includes(keyword)) ||
+    entry.name.toLowerCase().includes(keyword) || entry.description.toLowerCase().includes(keyword));
 }

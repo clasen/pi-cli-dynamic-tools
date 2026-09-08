@@ -1,17 +1,43 @@
 {
   "name": "pi-cli-dynamic-tools",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Pi extension that manages a local toolbox of auto-generated CLI tools",
   "type": "module",
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "tsx test.mjs",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
   },
   "peerDependencies": {
-    "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-ai": "*",
-    "@sinclair/typebox": "*"
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
   },
-  "keywords": ["pi-extension", "pi-package", "toolbox", "cli-tools"],
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "devDependencies": {
+    "@earendil-works/pi-ai": "0.85.1",
+    "@earendil-works/pi-coding-agent": "0.85.1",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  },
+  "keywords": [
+    "pi-extension",
+    "pi-package",
+    "toolbox",
+    "cli-tools"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/clasen/pi-cli-dynamic-tools.git"
@@ -19,6 +45,6 @@
   "homepage": "https://github.com/clasen/pi-cli-dynamic-tools#readme",
   "bugs": {
     "url": "https://github.com/clasen/pi-cli-dynamic-tools/issues"
-  },  
+  },
   "license": "MIT"
 }

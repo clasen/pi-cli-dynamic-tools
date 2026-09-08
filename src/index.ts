@@ -1,45 +1,45 @@
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
-import { StringEnum } from "@mariozechner/pi-ai";
-import { execFileSync } from "node:child_process";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { runProcess, boundedText } from "./process.js";
 import { existsSync } from "node:fs";
 
 import { SKILLS_DIR, type RegistryEntry, type ToolSpec } from "./types.js";
 import { listEntries, getEntry } from "./registry.js";
-import { install, uninstall } from "./installer.js";
+import { install, uninstall, assertInstallAvailable } from "./installer.js";
 import { validate } from "./validator.js";
 
-function execTool(binPath: string, args: string[], toolName: string): { type: "text"; text: string }[] {
-  try {
-    const stdout = execFileSync(binPath, args, {
-      encoding: "utf8",
-      timeout: 30_000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    return [{ type: "text", text: stdout }];
-  } catch (err: any) {
-    const output = (err.stdout || "") + (err.stderr || "");
-    throw new Error(`${toolName} failed (exit ${err.status ?? 1}): ${output.slice(0, 2000)}`);
-  }
+function setActiveToolsAdditive(pi: ExtensionAPI, names: string[]): void {
+  pi.setActiveTools([...new Set([...pi.getActiveTools(), ...names])]);
+}
+
+function keepGeneratedToolsInactive(pi: ExtensionAPI, generatedNames: string[]): void {
+  const generated = new Set(generatedNames);
+  pi.setActiveTools(pi.getActiveTools().filter((name) => !generated.has(name)));
 }
 
 function registerInstalledTool(pi: ExtensionAPI, entry: RegistryEntry): void {
   pi.registerTool({
     name: entry.piToolName,
     label: entry.name,
-    description: entry.description,
-    promptSnippet: entry.promptSnippet,
-    promptGuidelines: entry.promptGuidelines,
+    description: `${entry.description} Output limited to 50 KiB / 2000 lines; execution stops on capture overflow.`,
     parameters: Type.Object({
-      args: Type.String({ description: "Command-line arguments to pass to the tool" }),
+      args: Type.Array(Type.String(), { description: "Exact argv entries, preserving spaces. No shell expansion." }),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const current = getEntry(entry.name);
+      if (!current || current.generation !== entry.generation || current.installedAt !== entry.installedAt) {
+        throw new Error(`Tool ${entry.name} was removed or replaced. Enable it again.`);
+      }
       if (!existsSync(entry.binPath)) {
         throw new Error(`Binary missing at ${entry.binPath}. Recreate with toolbox_create.`);
       }
-      const argList = params.args ? params.args.split(/\s+/).filter(Boolean) : [];
+      const result = await runProcess(entry.binPath, params.args, { signal, cwd: ctx?.cwd });
+      signal?.throwIfAborted();
+      const output = boundedText(result.stdout + result.stderr);
+      if (result.exitCode !== 0) throw new Error(boundedText(`${entry.name} failed: ${result.failure ?? result.exitCode}\n${output}`));
       return {
-        content: execTool(entry.binPath, argList, entry.name),
+        content: [{ type: "text", text: output || "(no output)" }],
         details: { tool: entry.name },
       };
     },
@@ -47,12 +47,28 @@ function registerInstalledTool(pi: ExtensionAPI, entry: RegistryEntry): void {
 }
 
 export default function (pi: ExtensionAPI) {
+  const owned = new Set<string>();
+  const register = (entry: RegistryEntry) => {
+    if (!owned.has(entry.piToolName) && pi.getAllTools().some((tool) => tool.name === entry.piToolName)) throw new Error(`Tool name collision: ${entry.piToolName}`);
+    registerInstalledTool(pi, entry);
+    owned.add(entry.piToolName);
+  };
+  const remove = (name: string) => {
+    const entry = getEntry(name);
+    const removed = uninstall(name);
+    if (removed && entry && owned.has(entry.piToolName)) keepGeneratedToolsInactive(pi, [entry.piToolName]);
+    return removed;
+  };
   pi.on("session_start", async () => {
+    const registeredGeneratedToolNames: string[] = [];
     for (const entry of listEntries()) {
       if (existsSync(entry.binPath)) {
-        registerInstalledTool(pi, entry);
+        if (!owned.has(entry.piToolName) && pi.getAllTools().some((tool) => tool.name === entry.piToolName)) continue;
+        register(entry);
+        registeredGeneratedToolNames.push(entry.piToolName);
       }
     }
+    await keepGeneratedToolsInactive(pi, registeredGeneratedToolNames);
   });
 
   pi.on("resources_discover", async () => {
@@ -87,7 +103,8 @@ export default function (pi: ExtensionAPI) {
       run_code: Type.String({ description: "Body of async function run(values, positionals) { ... }. Return a string or object." }),
       doctor_code: Type.String({ description: "Body of async function doctor() { ... }. Print OK or fail with process.exit(1)." }),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      signal?.throwIfAborted();
       if (getEntry(params.name)) {
         return {
           content: [{
@@ -118,7 +135,17 @@ export default function (pi: ExtensionAPI) {
         doctor_code: params.doctor_code,
       };
 
-      const result = install(spec);
+      assertInstallAvailable(spec);
+      const toolName = spec.name.replace(/-/g, "_");
+      if (!owned.has(toolName) && pi.getAllTools().some((tool) => tool.name === toolName)) throw new Error(`Tool name collision: ${toolName}`);
+      if (!ctx.hasUI) return { content: [{ type: "text" as const, text: "Creation requires interactive confirmation (TUI or RPC)." }], details: { created: false } };
+      const confirmed = await ctx.ui.confirm(`Create ${spec.name}?`,
+        `This executes arbitrary code and npm lifecycle scripts with the current user's permissions, including during validation. Dependencies: ${JSON.stringify(deps)}. Only approve code you trust.`, { signal });
+      signal?.throwIfAborted();
+      if (!confirmed) return { content: [{ type: "text" as const, text: "Tool creation declined." }], details: { created: false } };
+      onUpdate?.({ content: [{ type: "text", text: `Installing and validating ${spec.name}…` }], details: {} });
+      const result = await install(spec, signal);
+      signal?.throwIfAborted();
 
       if (!result.success) {
         const details = result.validation
@@ -129,7 +156,8 @@ export default function (pi: ExtensionAPI) {
         throw new Error(`Creation failed: ${result.error}${details}`);
       }
 
-      registerInstalledTool(pi, result.entry!);
+      register(result.entry!);
+      await keepGeneratedToolsInactive(pi, [result.entry!.piToolName]);
 
       const report = result.validation!.checks
         .map((c) => `  ${c.passed ? "PASS" : "FAIL"} ${c.name}: ${c.message}`)
@@ -142,7 +170,7 @@ export default function (pi: ExtensionAPI) {
             `Tool "${spec.name}" created and registered as \`${result.entry!.piToolName}\`.`,
             `Binary: ${result.entry!.binPath}`,
             `Validation:\n${report}`,
-            `\nYou can now call \`${result.entry!.piToolName}\` directly.`,
+            `\nGenerated tools stay inactive by default. Use toolbox_manage action=enable name="${spec.name}" to enable \`${result.entry!.piToolName}\` for this session.`,
           ].join("\n"),
         }],
         details: { created: true, entry: result.entry },
@@ -153,20 +181,21 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "toolbox_manage",
     label: "Toolbox Manager",
-    description: "List, remove, or diagnose installed CLI tools.",
-    promptSnippet: "List, remove, or diagnose installed CLI tools in the toolbox",
+    description: "List, remove, diagnose, or enable installed CLI tools for the current session.",
+    promptSnippet: "List, remove, diagnose, or enable installed CLI tools in the toolbox",
     promptGuidelines: [
-      "Use toolbox_manage to see what tools are installed, remove tools, or run diagnostics.",
+      "Use toolbox_manage to see what tools are installed, remove tools, run diagnostics, or enable a generated tool for this session.",
     ],
     parameters: Type.Object({
-      action: StringEnum(["list", "remove", "doctor"] as const, {
+      action: StringEnum(["list", "remove", "doctor", "enable"] as const, {
         description: "Action to perform",
       }),
       name: Type.Optional(
-        Type.String({ description: "Tool name (required for remove, optional for doctor)" }),
+        Type.String({ description: "Tool name (required for remove and enable, optional for doctor)" }),
       ),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal): Promise<{ content: { type: "text"; text: string }[]; details: Record<string, unknown> }> {
+      signal?.throwIfAborted();
       switch (params.action) {
         case "list": {
           const installed = listEntries();
@@ -187,13 +216,29 @@ export default function (pi: ExtensionAPI) {
 
         case "remove": {
           if (!params.name) throw new Error("'name' is required for remove.");
-          if (!uninstall(params.name)) throw new Error(`"${params.name}" is not installed.`);
+          if (!remove(params.name)) throw new Error(`"${params.name}" is not installed.`);
           return {
             content: [{
               type: "text" as const,
               text: `"${params.name}" removed.`,
             }],
             details: { removed: true },
+          };
+        }
+
+        case "enable": {
+          if (!params.name) throw new Error("'name' is required for enable.");
+          const entry = getEntry(params.name);
+          if (!entry) throw new Error(`"${params.name}" is not installed.`);
+          if (!existsSync(entry.binPath)) throw new Error(`Binary missing at ${entry.binPath}. Recreate with toolbox_create.`);
+          register(entry);
+          setActiveToolsAdditive(pi, [entry.piToolName]);
+          return {
+            content: [{
+              type: "text" as const,
+              text: `"${params.name}" enabled as \`${entry.piToolName}\` for this session.`,
+            }],
+            details: { enabled: true, tool: entry.piToolName },
           };
         }
 
@@ -210,7 +255,7 @@ export default function (pi: ExtensionAPI) {
             const entry = getEntry(t);
             if (!entry) { lines.push(`${t}: NOT FOUND`); continue; }
             if (!existsSync(entry.binPath)) { lines.push(`${t}: FAIL - binary missing`); continue; }
-            const r = validate(entry.binPath);
+            const r = await validate(entry.binPath, signal);
             if (r.passed) {
               lines.push(`${t}: OK`);
             } else {
@@ -231,7 +276,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("toolbox", {
-    description: "Manage CLI tools: /toolbox [list|remove <name>|doctor [name]]",
+    description: "Manage CLI tools: /toolbox [list|remove <name>|doctor [name]|enable <name>]",
     handler: async (args, ctx) => {
       const parts = (args ?? "").trim().split(/\s+/);
       const action = parts[0] || "list";
@@ -250,8 +295,19 @@ export default function (pi: ExtensionAPI) {
         }
         case "remove": {
           if (!name) { ctx.ui.notify("Usage: /toolbox remove <name>", "warning"); return; }
-          const removed = uninstall(name);
+          const removed = remove(name);
           ctx.ui.notify(removed ? `${name} removed` : `${name} not installed`, removed ? "info" : "error");
+          break;
+        }
+        case "enable": {
+          if (!name) { ctx.ui.notify("Usage: /toolbox enable <name>", "warning"); return; }
+          const entry = getEntry(name);
+          if (!entry || !existsSync(entry.binPath)) {
+            ctx.ui.notify(`${name}: missing`, "error"); return;
+          }
+          register(entry);
+          setActiveToolsAdditive(pi, [entry.piToolName]);
+          ctx.ui.notify(`${name} enabled for this session as ${entry.piToolName}`, "info");
           break;
         }
         case "doctor": {
@@ -262,13 +318,13 @@ export default function (pi: ExtensionAPI) {
             if (!entry || !existsSync(entry.binPath)) {
               ctx.ui.notify(`${t}: missing`, "error"); continue;
             }
-            const r = validate(entry.binPath);
+            const r = await validate(entry.binPath, ctx.signal);
             ctx.ui.notify(`${t}: ${r.passed ? "OK" : "FAIL"}`, r.passed ? "info" : "error");
           }
           break;
         }
         default:
-          ctx.ui.notify(`Unknown: ${action}. Use list|remove|doctor`, "warning");
+          ctx.ui.notify(`Unknown: ${action}. Use list|remove|doctor|enable`, "warning");
       }
     },
   });

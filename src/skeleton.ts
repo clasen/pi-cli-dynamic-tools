@@ -1,25 +1,15 @@
 import type { ToolSpec } from "./types.js";
 
 export function buildScript(spec: ToolSpec): string {
-  const piToolName = spec.name.replace(/-/g, "_");
-
-  return `#!/usr/bin/env node
-import { parseArgs } from "node:util";
-${spec.imports}
-
-const NAME = ${JSON.stringify(spec.name)};
-const VERSION = "1.0.0";
-const DESCRIPTION = ${JSON.stringify(spec.description)};
-
-const HELP = \`NAME
-  \${NAME} - \${DESCRIPTION}
+  const help = `NAME
+  ${spec.name} - ${spec.description}
 
 USAGE
-  \${NAME} <args> [options]
-  \${NAME} <subcommand>
+  ${spec.name} <args> [options]
+  ${spec.name} <subcommand>
 
 DESCRIPTION
-  \${DESCRIPTION}
+  ${spec.description}
 
 OPTIONS
 ${spec.options_help}
@@ -35,7 +25,17 @@ EXIT CODES
   1   General error
   2   Network error
   3   Invalid arguments
-\`;
+`;
+
+  return `#!/usr/bin/env node
+import { parseArgs } from "node:util";
+${spec.imports}
+
+const NAME = ${JSON.stringify(spec.name)};
+const VERSION = "1.0.0";
+const DESCRIPTION = ${JSON.stringify(spec.description)};
+
+const HELP = ${JSON.stringify(help)};
 
 const SCHEMA = ${spec.schema};
 
@@ -83,10 +83,13 @@ async function main() {
       console.log(JSON.stringify(result, null, 2));
     }
   } catch (err) {
-    die("Error: " + err.message, err.code || 1);
+    die("Error: " + (err?.message ?? String(err)), Number.isInteger(err?.code) && err.code > 0 && err.code <= 255 ? err.code : 1);
   }
 }
 
-main();
+main().catch((err) => {
+  const code = typeof err?.code === "string" && err.code.startsWith("ERR_PARSE_ARGS") ? 3 : 1;
+  die("Error: " + (err?.message ?? String(err)), code);
+});
 `;
 }

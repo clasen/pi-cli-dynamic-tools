@@ -1,11 +1,12 @@
-import { mkdirSync, writeFileSync, chmodSync, rmSync, existsSync, readFileSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { mkdirSync, writeFileSync, rmSync, lstatSync } from "node:fs";
 import { join } from "node:path";
-import { INSTALLS_DIR, BIN_DIR, SKILLS_DIR, type RegistryEntry, type ToolSpec, type ValidationResult } from "./types.js";
-import { saveEntry, removeEntry, getEntry } from "./registry.js";
+import { randomUUID } from "node:crypto";
+import { INSTALLS_DIR, BIN_DIR, SKILLS_DIR, REGISTRY_DIR, RESERVED_TOOL_NAMES, assertToolName, assertSafePath, type RegistryEntry, type ToolSpec, type ValidationResult } from "./types.js";
+import { saveEntry, getEntry } from "./registry.js";
 import { validate } from "./validator.js";
-import { generateSkill, removeSkill } from "./skill-gen.js";
+import { generateSkill } from "./skill-gen.js";
 import { buildScript } from "./skeleton.js";
+import { runProcess, boundedText } from "./process.js";
 
 export interface InstallResult {
   success: boolean;
@@ -14,120 +15,104 @@ export interface InstallResult {
   error?: string;
 }
 
-function ensureDirs(): void {
-  for (const dir of [INSTALLS_DIR, BIN_DIR, SKILLS_DIR]) {
-    mkdirSync(dir, { recursive: true });
+const installing = new Set<string>();
+const targets = (name: string) => [join(INSTALLS_DIR, name), join(BIN_DIR, name), join(SKILLS_DIR, name), join(REGISTRY_DIR, `${name}.json`)];
+
+export function assertSpec(spec: ToolSpec): void {
+  assertToolName(spec?.name);
+  if (RESERVED_TOOL_NAMES.has(spec.name.replace(/-/g, "_"))) throw new Error("Tool name collides with a reserved tool");
+  for (const key of ["description", "imports", "options_help", "examples_help", "parse_options", "schema", "run_code", "doctor_code"] as const) {
+    if (typeof spec[key] !== "string" || spec[key].length > 100_000) throw new Error(`Invalid ${key}`);
+  }
+  if (!spec.description.trim() || spec.description.length > 512) throw new Error("Description must contain 1–512 characters");
+  if (!spec.dependencies || typeof spec.dependencies !== "object" || Array.isArray(spec.dependencies) ||
+      Object.entries(spec.dependencies).some(([name, version]) => !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/.test(name) || typeof version !== "string" || !version.trim() || version.length > 2048)) {
+    throw new Error("Dependencies must be an object mapping npm package names to version strings");
   }
 }
 
-function scaffold(spec: ToolSpec): string {
-  const installDir = join(INSTALLS_DIR, spec.name);
-
-  if (existsSync(installDir)) {
-    rmSync(installDir, { recursive: true, force: true });
-  }
-  mkdirSync(installDir, { recursive: true });
-
-  const pkgJson = {
-    name: `toolbox-${spec.name}`,
-    version: "1.0.0",
-    type: "module",
-    bin: { [spec.name]: "./index.mjs" },
-    ...(Object.keys(spec.dependencies).length > 0 ? { dependencies: spec.dependencies } : {}),
-  };
-
-  writeFileSync(join(installDir, "package.json"), JSON.stringify(pkgJson, null, 2), "utf8");
-
-  const script = buildScript(spec);
-  const scriptPath = join(installDir, "index.mjs");
-  writeFileSync(scriptPath, script, "utf8");
-  chmodSync(scriptPath, 0o755);
-
-  return installDir;
-}
-
-function npmInstall(installDir: string): void {
-  const pkg = JSON.parse(readFileSync(join(installDir, "package.json"), "utf8"));
-  const hasDeps = pkg.dependencies && Object.keys(pkg.dependencies).length > 0;
-  if (!hasDeps) return;
-
-  execSync("npm install --production --no-fund --no-audit", {
-    cwd: installDir,
-    encoding: "utf8",
-    timeout: 60_000,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-}
-
-function createWrapper(name: string): string {
-  const wrapperPath = join(BIN_DIR, name);
-  const installDir = join(INSTALLS_DIR, name);
-  const content = `#!/bin/sh\nexec node "${join(installDir, "index.mjs")}" "$@"\n`;
-  writeFileSync(wrapperPath, content, "utf8");
-  chmodSync(wrapperPath, 0o755);
-  return wrapperPath;
-}
-
-function cleanup(name: string): void {
-  const installDir = join(INSTALLS_DIR, name);
-  const wrapperPath = join(BIN_DIR, name);
-  if (existsSync(installDir)) rmSync(installDir, { recursive: true, force: true });
-  if (existsSync(wrapperPath)) rmSync(wrapperPath, { force: true });
-  removeSkill(name);
-  removeEntry(name);
-}
-
-export function install(spec: ToolSpec): InstallResult {
-  ensureDirs();
-  const piToolName = spec.name.replace(/-/g, "_");
-
-  try {
-    const installDir = scaffold(spec);
-
+export function assertInstallAvailable(spec: ToolSpec): void {
+  assertSpec(spec);
+  if (installing.has(spec.name)) throw new Error("Tool lifecycle operation already in progress");
+  for (const path of targets(spec.name)) {
+    assertSafePath(path);
     try {
-      npmInstall(installDir);
-    } catch (err: any) {
-      cleanup(spec.name);
-      return { success: false, error: `npm install failed: ${err.message}` };
+      lstatSync(path);
+    } catch (error: any) {
+      if (error.code === "ENOENT") continue;
+      throw error;
     }
+    throw new Error(`Target already exists; remove it explicitly first: ${path}`);
+  }
+}
 
-    const binPath = createWrapper(spec.name);
-    const validation = validate(binPath);
-
-    if (!validation.passed) {
-      const failures = validation.checks
-        .filter((c) => !c.passed)
-        .map((c) => `${c.name}: ${c.message}`)
-        .join("; ");
-      cleanup(spec.name);
-      return { success: false, validation, error: `Contract validation failed: ${failures}` };
+export async function install(spec: ToolSpec, signal?: AbortSignal): Promise<InstallResult> {
+  // Track only artifacts this attempt actually created; never clean by requested name.
+  const owned: { path: string; dev: number; ino: number }[] = [];
+  const remember = (path: string) => { const stat = lstatSync(path); owned.push({ path, dev: stat.dev, ino: stat.ino }); };
+  let locked = false;
+  let validation: ValidationResult | undefined;
+  try {
+    signal?.throwIfAborted();
+    assertInstallAvailable(spec);
+    installing.add(spec.name);
+    locked = true;
+    const [installDir, binPath] = targets(spec.name);
+    for (const dir of [INSTALLS_DIR, BIN_DIR, SKILLS_DIR, REGISTRY_DIR]) mkdirSync(dir, { recursive: true });
+    mkdirSync(installDir);
+    remember(installDir);
+    writeFileSync(join(installDir, "package.json"), JSON.stringify({ name: `toolbox-${spec.name}`, version: "1.0.0", type: "module", dependencies: spec.dependencies }, null, 2), { flag: "wx" });
+    writeFileSync(join(installDir, "index.mjs"), buildScript(spec), { flag: "wx", mode: 0o755 });
+    if (Object.keys(spec.dependencies).length) {
+      const npm = await runProcess("npm", ["install", "--omit=dev", "--no-fund", "--no-audit"], { cwd: installDir, signal, timeout: 60_000 });
+      if (npm.exitCode !== 0) throw new Error(`npm install failed: ${npm.failure ?? npm.stderr}`);
     }
-
+    signal?.throwIfAborted();
+    assertSafePath(binPath);
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    writeFileSync(binPath, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(installDir, "index.mjs"))} "$@"\n`, { flag: "wx", mode: 0o755 });
+    remember(binPath);
+    validation = await validate(binPath, signal);
+    if (!validation.passed) throw new Error(`Contract validation failed: ${validation.checks.filter((check) => !check.passed).map((check) => `${check.name}: ${check.message}`).join("; ")}`);
+    signal?.throwIfAborted();
+    const piToolName = spec.name.replace(/-/g, "_");
     const entry: RegistryEntry = {
-      name: spec.name,
-      version: "1.0.0",
-      description: spec.description,
-      capabilities: [spec.name],
-      installedAt: new Date().toISOString(),
-      installDir,
-      binPath,
-      piToolName,
+      name: spec.name, version: "1.0.0", description: spec.description, capabilities: [spec.name],
+      installedAt: new Date().toISOString(), installDir, binPath, piToolName,
       promptSnippet: spec.description,
       promptGuidelines: [`Use ${piToolName} when the user needs ${spec.description.toLowerCase()}.`],
     };
-
-    saveEntry(entry);
+    // A generation ID prevents an old handler from executing a replacement installation.
+    Object.assign(entry, { generation: randomUUID() });
     generateSkill(entry);
-
+    remember(join(SKILLS_DIR, spec.name));
+    saveEntry(entry);
+    remember(join(REGISTRY_DIR, `${spec.name}.json`));
     return { success: true, entry, validation };
-  } catch (err: any) {
-    cleanup(spec.name);
-    return { success: false, error: err.message };
+  } catch (error: any) {
+    const cleanupErrors: string[] = [];
+    for (const artifact of owned.reverse()) {
+      try {
+        assertSafePath(artifact.path);
+        const stat = lstatSync(artifact.path);
+        if (stat.dev === artifact.dev && stat.ino === artifact.ino) rmSync(artifact.path, { recursive: stat.isDirectory(), force: true });
+      } catch (cleanupError: any) {
+        if (cleanupError.code !== "ENOENT") cleanupErrors.push(cleanupError.message);
+      }
+    }
+    return { success: false, validation, error: boundedText(`${error.message}${cleanupErrors.length ? `; cleanup incomplete: ${cleanupErrors.join("; ")}` : ""}`) };
+  } finally {
+    if (locked) installing.delete(spec.name);
   }
 }
 
 export function uninstall(name: string): boolean {
+  assertToolName(name);
+  if (installing.has(name)) throw new Error("Tool lifecycle operation already in progress");
   if (!getEntry(name)) return false;
-  cleanup(name);
+  const paths = targets(name);
+  // Validate all paths before deleting anything. Registry removal revokes stale handlers first.
+  paths.forEach(assertSafePath);
+  for (const path of paths.reverse()) rmSync(path, { recursive: true, force: true });
   return true;
 }
