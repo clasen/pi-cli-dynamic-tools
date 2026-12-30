@@ -10,7 +10,7 @@
   },
   "scripts": {
     "test": "tsx test.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check --no-script",
     "check": "npm run typecheck && npm test"
   },
   "peerDependencies": {
